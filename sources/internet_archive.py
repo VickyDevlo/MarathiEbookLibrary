@@ -246,6 +246,43 @@ def safe_filename(value):
     return (value or "Marathi_Book")[:110]
 
 
+def choose_marathi_title(doc, metadata, identifier):
+    """
+    Prefer a title containing Devanagari characters.
+    Never translate or invent a Marathi title.
+    """
+
+    title_fields = [
+        "title",
+        "title_alt",
+        "alternative_title",
+        "original_title",
+        "title_original",
+    ]
+
+    # Check fetched metadata first.
+    for field in title_fields:
+        for value in _as_list(metadata.get(field)):
+            value = str(value).strip()
+
+            if re.search(r"[\u0900-\u097F]", value):
+                return value
+
+    # Then check the search result.
+    for value in _as_list(doc.get("title")):
+        value = str(value).strip()
+
+        if re.search(r"[\u0900-\u097F]", value):
+            return value
+
+    # No Marathi title found: preserve the original title.
+    original = metadata.get("title") or doc.get("title") or identifier
+
+    if isinstance(original, list):
+        original = original[0] if original else identifier
+
+    return str(original).strip()
+
 def _valid_pdf(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size < 10:
@@ -263,7 +300,7 @@ def _valid_pdf(path):
 
 def download_pdf(identifier, title, file_info):
     original_name = file_info["name"]
-    filename = f"{safe_filename(title)}_{identifier[:8]}.pdf"
+    filename = safe_filename(title) + ".pdf"
     destination = PDF_DIR / filename
     temporary = PDF_DIR / f"{filename}.part"
 
@@ -344,6 +381,7 @@ def _record_report(row):
         report_rows.append(row)
 
 
+
 def process_book(doc):
     global downloaded_count, run_downloaded_count, active_downloads
 
@@ -356,15 +394,7 @@ def process_book(doc):
         title = title[0] if title else identifier
     title = str(title)
 
-    # Database-based duplicate protection.
     if is_downloaded(identifier):
-        return
-
-    # Also recognize valid files created by the previous title-only version.
-    # This prevents re-downloading old files after upgrading the code.
-    legacy_file = PDF_DIR / f"{safe_filename(title)}.pdf"
-    if _valid_pdf(legacy_file):
-        mark_downloaded(identifier, title, legacy_file)
         return
 
     search_license = doc.get("licenseurl", "")
@@ -375,16 +405,28 @@ def process_book(doc):
         search_license=search_license,
         search_language=search_language,
     )
+
     if not result:
         return
 
     metadata, files = result
 
+    # Prefer Marathi title for filename.
+    title = choose_marathi_title(doc, metadata, identifier)
+
+    if not (
+        is_marathi(metadata.get("language"))
+        or is_marathi(search_language)
+    ):
+        return
+
+    if not has_allowed_rights(metadata, search_license):
+        return
+
     pdf = find_original_pdf(files)
     if not pdf:
         return
 
-    # Reserve one target slot before starting the network download.
     with counter_lock:
         if downloaded_count + active_downloads >= TARGET_DOWNLOADS:
             return
@@ -396,7 +438,6 @@ def process_book(doc):
         if success:
             output_path = PDF_DIR / filename
 
-            # Only add the identifier after the completed PDF is validated.
             if not mark_downloaded(identifier, title, output_path):
                 return
 
@@ -436,7 +477,6 @@ def process_book(doc):
     finally:
         with counter_lock:
             active_downloads -= 1
-
 
 def save_report():
     fields = [
