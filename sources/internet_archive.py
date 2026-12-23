@@ -4,6 +4,8 @@ import time
 import threading
 import requests
 
+from collections import Counter
+
 from pathlib import Path
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -57,6 +59,13 @@ downloaded_count = 0  # cumulative completed count, including previous runs
 run_downloaded_count = 0
 active_downloads = 0
 report_rows = []
+used_names = set()
+skip_reasons = Counter()
+
+
+def _skip(reason):
+    with counter_lock:
+        skip_reasons[reason] += 1
 
 
 def _as_list(value):
@@ -205,9 +214,9 @@ def get_metadata(identifier, search_license="", search_language=None):
 
 
 
-def find_original_pdf(files):
-    """Return an accessible original PDF only."""
-    candidates = []
+def find_pdf(files):
+    """Return the best public PDF: original first, else Archive's derived PDF."""
+    originals, derived = [], []
 
     for item in files:
         name = str(item.get("name", ""))
@@ -215,10 +224,10 @@ def find_original_pdf(files):
         if not name.lower().endswith(".pdf"):
             continue
 
-        if str(item.get("private", "")).lower() == "true":
+        if name.lower().endswith("_encrypted.pdf"):
             continue
 
-        if str(item.get("source", "")).strip().lower() != "original":
+        if str(item.get("private", "")).lower() == "true":
             continue
 
         try:
@@ -226,18 +235,19 @@ def find_original_pdf(files):
         except (TypeError, ValueError):
             continue
 
-        if size > 0 and (
-            MAX_FILE_SIZE is None or size <= MAX_FILE_SIZE
-        ):
-            candidates.append(item)
+        if size <= 0 or (MAX_FILE_SIZE is not None and size > MAX_FILE_SIZE):
+            continue
 
+        if str(item.get("source", "")).strip().lower() == "original":
+            originals.append(item)
+        else:
+            derived.append(item)
+
+    candidates = originals or derived
     if not candidates:
         return None
 
-    return max(
-        candidates,
-        key=lambda item: int(item.get("size", 0))
-    )
+    return max(candidates, key=lambda item: int(item.get("size", 0)))
 
 
 def safe_filename(value):
@@ -300,7 +310,16 @@ def _valid_pdf(path):
 
 def download_pdf(identifier, title, file_info):
     original_name = file_info["name"]
-    filename = safe_filename(title) + ".pdf"
+    # Title only; add the identifier just when another book has the same name.
+    base = safe_filename(title)[:90]
+    # If name and ID differ only in punctuation/case, show the ID.
+    if re.sub(r"[\W_]+", "", title).lower() == re.sub(r"[\W_]+", "", identifier).lower():
+        base = safe_filename(identifier)[:90]
+    with counter_lock:
+        filename = base + ".pdf"
+        if (PDF_DIR / filename).exists() or filename.lower() in used_names:
+            filename = f"{base} ({identifier[:80]}).pdf"
+        used_names.add(filename.lower())
     destination = PDF_DIR / filename
     temporary = PDF_DIR / f"{filename}.part"
 
@@ -395,18 +414,20 @@ def process_book(doc):
     title = str(title)
 
     if is_downloaded(identifier):
+        _skip("Already downloaded")
         return
 
     search_license = doc.get("licenseurl", "")
     search_language = doc.get("language", [])
 
-    result, _error = get_metadata(
+    result, error = get_metadata(
         identifier,
         search_license=search_license,
         search_language=search_language,
     )
 
     if not result:
+        _skip(error)
         return
 
     metadata, files = result
@@ -423,8 +444,9 @@ def process_book(doc):
     if not has_allowed_rights(metadata, search_license):
         return
 
-    pdf = find_original_pdf(files)
+    pdf = find_pdf(files)
     if not pdf:
+        _skip("No public PDF within size limit")
         return
 
     with counter_lock:
@@ -464,6 +486,7 @@ def process_book(doc):
             )
 
         else:
+            _skip("Download failed")
             _record_report({
                 "title": title,
                 "author": metadata.get("creator", ""),
@@ -502,6 +525,8 @@ def download_books():
     with report_lock:
         report_rows.clear()
 
+    skip_reasons.clear()
+
     print("=" * 60)
     print("MARATHI EBOOK LIBRARY - BULK DOWNLOADER")
     print("=" * 60)
@@ -510,7 +535,7 @@ def download_books():
     print(f"Remaining to target: {max(0, TARGET_DOWNLOADS - downloaded_count)}")
     print(f"Parallel downloads: {MAX_WORKERS}")
     print("Duplicate protection: SQLite identifier + PDF validation")
-    print("PDF selection: Original PDF only")
+    print("PDF selection: Original PDF, else derived PDF")
 
     if downloaded_count >= TARGET_DOWNLOADS:
         print("\nTarget already reached. No new downloads needed.")
@@ -538,3 +563,7 @@ def download_books():
     print(f"Total completed books: {downloaded_count}/{TARGET_DOWNLOADS}")
     print(f"PDF folder: {PDF_DIR}")
     print(f"Report: {REPORT_FILE}")
+
+    print("\nSkipped items:")
+    for reason, count in skip_reasons.most_common():
+        print(f"  {count:>5}  {reason}")
